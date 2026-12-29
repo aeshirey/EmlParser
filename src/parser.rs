@@ -1,4 +1,10 @@
-use std::{fs, iter::Peekable, path::Path, sync::LazyLock};
+use std::{
+    fs,
+    io::{self, BufRead, BufReader, Read, Seek},
+    iter::Peekable,
+    path::Path,
+    sync::LazyLock,
+};
 
 use regex::Regex;
 
@@ -38,6 +44,8 @@ enum BodyHandling {
 pub struct EmlParser {
     content: String,
     position: usize,
+    file_reader: Option<BufReader<fs::File>>,
+    file_started: bool,
 
     body_handling: BodyHandling,
 }
@@ -60,17 +68,13 @@ static ADDR_RE2: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^\s*([^"<>@]+@[^"<>@\s,]+)[ ,]*"#).unwrap());
 
 impl EmlParser {
-    /// Read an .eml file from disk, parsing its contents.
-    /// Note that the current implementation loads the entire file to memory since `std::fs::File`
-    /// doesn't provide an iterator over `char` that could give a `Peekable`.
-    // One possible TODO is rolling something like https://github.com/C4K3/peekable-reader-rs into
-    // this project.
+    /// Open an .eml file. Parsing reads the header and the requested body bytes.
     pub fn from_file(filename: impl AsRef<Path>) -> Result<Self, EmlError> {
-        let content = fs::read_to_string(filename)?;
-
         Ok(EmlParser {
-            content,
+            content: String::new(),
             position: 0,
+            file_reader: Some(BufReader::new(fs::File::open(filename)?)),
+            file_started: false,
             body_handling: BodyHandling::All,
         })
     }
@@ -79,6 +83,8 @@ impl EmlParser {
         EmlParser {
             content,
             position: 0,
+            file_reader: None,
+            file_started: false,
             body_handling: BodyHandling::All,
         }
     }
@@ -100,6 +106,15 @@ impl EmlParser {
     }
 
     pub fn parse(&mut self) -> Result<Eml, EmlError> {
+        self.position = 0;
+        if let Some(reader) = self.file_reader.as_mut() {
+            if self.file_started {
+                reader.rewind()?;
+            }
+            self.file_started = true;
+            self.content = read_message_header(reader)?;
+        }
+
         if self.content.is_empty() {
             return Err(EmlError::UnexpectedEndOfStream(String::from("Empty input")));
         }
@@ -107,7 +122,8 @@ impl EmlParser {
         let content = self.content.to_string(); // making a copy so we can have a mutable reference
         let chars = content.chars();
         let mut char_input = chars.peekable();
-        let eml = self.parse_email(&mut char_input)?;
+        let mut eml = self.parse_email(&mut char_input)?;
+        eml.body = self.parse_body()?;
 
         Ok(eml)
     }
@@ -118,10 +134,7 @@ impl EmlParser {
     ) -> Result<Eml, EmlError> {
         let headers = self.parse_header_fields(char_input)?;
 
-        let mut result = Eml {
-            body: self.parse_body(),
-            ..Default::default()
-        };
+        let mut result = Eml::default();
 
         for header in headers {
             match (&header.name[..], &header.value) {
@@ -469,8 +482,23 @@ impl EmlParser {
         }
     }
 
-    fn parse_body(&mut self) -> Option<String> {
-        match self.body_handling {
+    fn parse_body(&mut self) -> Result<Option<String>, EmlError> {
+        if let Some(file) = self.file_reader.as_mut() {
+            // Any bytes the header parser left unconsumed precede the file's remaining bytes.
+            let prefix = &self.content.as_bytes()[self.position..];
+            let mut body_reader = prefix.chain(file);
+            return match self.body_handling {
+                BodyHandling::None => Ok(None),
+                BodyHandling::Preview(bytes) => Ok(Some(read_body_preview(body_reader, bytes)?)),
+                BodyHandling::All => {
+                    let mut body = String::new();
+                    body_reader.read_to_string(&mut body)?;
+                    Ok(Some(body))
+                }
+            };
+        }
+
+        Ok(match self.body_handling {
             BodyHandling::None => None,
             BodyHandling::Preview(bytes) => {
                 let bytes_remaining = self.content.len() - self.position;
@@ -482,7 +510,51 @@ impl EmlParser {
                 ))
             }
             BodyHandling::All => Some(String::from(&self.content[self.position..])),
+        })
+    }
+}
+
+// Keep the original delimiter bytes so the header parser can validate line endings.
+fn read_message_header(reader: &mut impl BufRead) -> io::Result<String> {
+    let mut header = Vec::new();
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            break;
         }
+
+        let end = buffer.iter().position(|&byte| {
+            let starts_with_newline = header.is_empty() && matches!(byte, b'\n' | b'\r');
+            header.push(byte);
+            starts_with_newline
+                || header.ends_with(b"\r\n\r\n")
+                || header.ends_with(b"\n\n")
+                || header.ends_with(b"\r\r")
+        });
+        let consumed = end.map_or(buffer.len(), |index| index + 1);
+        reader.consume(consumed);
+        if end.is_some() {
+            break;
+        }
+    }
+
+    String::from_utf8(header).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+fn read_body_preview(reader: impl Read, max_bytes: usize) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    reader.take(max_bytes as u64).read_to_end(&mut bytes)?;
+    let read = bytes.len();
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(err) if read == max_bytes && err.utf8_error().error_len().is_none() => {
+            // A byte budget can end inside a Unicode character. Keep its complete prefix.
+            let valid_len = err.utf8_error().valid_up_to();
+            let mut bytes = err.into_bytes();
+            bytes.truncate(valid_len);
+            String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+        }
+        Err(err) => Err(io::Error::new(io::ErrorKind::InvalidData, err)),
     }
 }
 
@@ -596,6 +668,87 @@ This is the start of the body
 
         let body = result.body.unwrap();
         assert_eq!("B", body);
+    }
+
+    #[test]
+    fn file_body_modes_read_only_the_requested_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("message.eml");
+        let mut bytes = "Subject: Café\r\n\r\nBá".as_bytes().to_vec();
+        bytes.push(0xff);
+        fs::write(&file, bytes).unwrap();
+
+        let header_only = EmlParser::from_file(&file)
+            .unwrap()
+            .ignore_body()
+            .parse()
+            .unwrap();
+        assert_eq!(header_only.subject.as_deref(), Some("Café"));
+        assert!(header_only.body.is_none());
+
+        let preview = EmlParser::from_file(&file)
+            .unwrap()
+            .with_body_preview(2)
+            .parse()
+            .unwrap();
+        assert_eq!(preview.body.as_deref(), Some("B"));
+
+        let mut all = EmlParser::from_file(&file).unwrap().with_body();
+        assert!(
+            matches!(all.parse(), Err(EmlError::IoError(error)) if error.kind() == io::ErrorKind::InvalidData)
+        );
+    }
+
+    #[test]
+    fn header_only_parsing_stops_before_a_large_file_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("large.eml");
+        let header = b"Subject: Example\r\n\r\n";
+        let mut data = header.to_vec();
+        data.extend(std::iter::repeat_n(b'x', 128 * 1024));
+        fs::write(&file, data).unwrap();
+
+        let mut parser = EmlParser::from_file(&file).unwrap().ignore_body();
+        assert!(parser.parse().unwrap().body.is_none());
+        assert_eq!(parser.content.len(), header.len());
+        let position = parser
+            .file_reader
+            .as_mut()
+            .unwrap()
+            .stream_position()
+            .unwrap();
+        assert_eq!(position, header.len() as u64);
+    }
+
+    #[test]
+    fn file_without_headers_preserves_the_body_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("message.eml");
+        fs::write(&file, "\r\nUnstructured body").unwrap();
+
+        let actual = EmlParser::from_file(&file).unwrap().parse().unwrap();
+        assert!(actual.headers.is_empty());
+        assert_eq!(actual.body.as_deref(), Some("\r\nUnstructured body"));
+    }
+
+    #[test]
+    fn file_and_string_parsing_agree_for_supported_line_endings() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("message.eml");
+        for newline in ["\r\n", "\n", "\r"] {
+            let source = format!(
+                "Subject: Café{newline}Example: first{newline} continuation{newline}{newline}Body"
+            );
+            fs::write(&file, &source).unwrap();
+            let expected = EmlParser::from_string(source).parse().unwrap();
+            let mut parser = EmlParser::from_file(&file).unwrap();
+            for _ in 0..2 {
+                let actual = parser.parse().unwrap();
+                assert_eq!(actual.subject, expected.subject);
+                assert_eq!(actual.body, expected.body);
+                assert_eq!(actual.headers[0].value, expected.headers[0].value);
+            }
+        }
     }
 
     #[test]

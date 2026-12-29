@@ -21,3 +21,6 @@ exclude = [
 [dependencies]
 regex = "1"
 rfc2047-decoder = "1.0"
+
+[dev-dependencies]
+tempfile = "3"
