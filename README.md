@@ -10,7 +10,10 @@ Finding the separator between the header and body follows the following transiti
 ![Transition diagram for detecting the header/body delimiter](https://raw.githubusercontent.com/aeshirey/EmlParser/master/transition_graph.png)
 
 # Usage
-You can use `EmlParser` with a `&str` or a filename:
+You can use `EmlParser` with a `&str` or a filename.
+For files, `parse()` reads the header and the requested body data. Use
+`ignore_body()` to skip the body or `with_body_preview(bytes)` to read a
+bounded UTF-8 preview.
 
 ```rust
 let eml: Eml = EmlParser::from_file("Re: hello.eml")?
